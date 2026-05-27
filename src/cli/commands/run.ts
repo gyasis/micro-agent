@@ -129,7 +129,7 @@ export async function runCommand(
         );
         if (!existingTest) {
           logger.info(
-            `No tests found for ${params.targetFile} — generating with Sonnet...`,
+            `No tests found for ${params.targetFile} — generating with Artisan model...`,
           );
           try {
             const genResult = await generateTestFile({
@@ -137,7 +137,11 @@ export async function runCommand(
               objective: params.objective,
               workingDir: params.workingDirectory,
               framework: params.testFramework,
-              model: options.artisan || 'claude-sonnet-4-20250514',
+              provider: (config.models?.artisan?.provider as any) || 'ollama',
+              model:
+                options.artisan ||
+                config.models?.artisan?.model ||
+                'devstral:latest',
               verbose: options.verbose,
             });
             logger.info(`Generated: ${genResult.testFilePath}`);
@@ -539,13 +543,16 @@ async function prepareRunParameters(
  * Parse a model spec like "ollama/qwen2.5-coder:latest" into { provider, model }.
  * Bare model names (no slash) default to openai.
  */
-function parseModelSpec(spec: string): { provider: string; model: string } {
+function parseModelSpec(spec: string): {
+  provider: 'anthropic' | 'google' | 'openai' | 'ollama' | 'azure' | 'huggingface';
+  model: string;
+} {
   const slashIndex = spec.indexOf('/');
   if (slashIndex === -1) {
     return { provider: 'openai', model: spec };
   }
   return {
-    provider: spec.slice(0, slashIndex),
+    provider: spec.slice(0, slashIndex) as any,
     model: spec.slice(slashIndex + 1),
   };
 }
@@ -580,26 +587,27 @@ async function initializeAgents(
   costTracker: CostTracker,
   options: RunOptions,
 ) {
+  // Fallbacks match defaults.ts (free-first local Ollama; no Anthropic key in this env).
   const librarianConfig = {
     type: 'librarian' as const,
-    provider: config.models?.librarian?.provider || 'google',
+    provider: config.models?.librarian?.provider || 'ollama',
     model:
-      options.librarian || config.models?.librarian?.model || 'gemini-2.0-pro',
+      options.librarian || config.models?.librarian?.model || 'qwen3-coder:30b',
     temperature: config.models?.librarian?.temperature || 0.3,
   };
 
   const artisanConfig = {
     type: 'artisan' as const,
-    provider: config.models?.artisan?.provider || 'anthropic',
+    provider: config.models?.artisan?.provider || 'ollama',
     model:
-      options.artisan || config.models?.artisan?.model || 'claude-sonnet-4.5',
+      options.artisan || config.models?.artisan?.model || 'devstral:latest',
     temperature: config.models?.artisan?.temperature || 0.7,
   };
 
   const criticConfig = {
     type: 'critic' as const,
-    provider: config.models?.critic?.provider || 'openai',
-    model: options.critic || config.models?.critic?.model || 'gpt-4.1-mini',
+    provider: config.models?.critic?.provider || 'ollama',
+    model: options.critic || config.models?.critic?.model || 'deepseek-r1:32b',
     temperature: config.models?.critic?.temperature || 0.2,
   };
 
@@ -697,9 +705,11 @@ async function runSimpleIteration(
     for (const failure of failedTests.slice(0, 5)) {
       logger.info(`    ✗ ${failure.name}`);
       if (failure.error?.message) {
-        logger.info(
-          `      ${failure.error.message.split('\n')[0].slice(0, 120)}`,
-        );
+        // Observable: show the first ~12 lines of the real error (rustc spans,
+        // assertion diffs) — not just a 120-char first line. The agent gets the
+        // full message; the operator/log gets enough to SEE what broke.
+        const lines = failure.error.message.split('\n').slice(0, 12);
+        for (const l of lines) logger.info(`      │ ${l.slice(0, 200)}`);
       }
     }
   }

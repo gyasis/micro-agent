@@ -14,6 +14,25 @@ function writeTmp(name: string, content: object): string {
   return p;
 }
 
+describe('tier think', () => {
+  const tier = (think: unknown) => ({
+    tiers: [{ name: 't', mode: 'full', maxIterations: 2, models: { artisan: 'ollama/m' }, think }],
+  });
+
+  it('accepts per-role booleans', () => {
+    expect(validateTierConfig(tier({ artisan: true, librarian: false }))).toEqual([]);
+  });
+
+  it('rejects a non-boolean role value', () => {
+    expect(validateTierConfig(tier({ critic: 'off' })).length).toBeGreaterThan(0);
+  });
+
+  it('keeps think after loading', async () => {
+    const cfg = await loadTierConfig(writeTmp('think.json', tier({ librarian: false })));
+    expect(cfg.tiers[0].think).toEqual({ librarian: false });
+  });
+});
+
 describe('validateTierConfig', () => {
   it('returns empty array for valid config', () => {
     const config = {
@@ -76,5 +95,13 @@ describe('loadTierConfig', () => {
   it('throws on schema violation with descriptive message', async () => {
     const p = writeTmp('invalid-schema.json', { tiers: [] });
     await expect(loadTierConfig(p)).rejects.toThrow('Tier config invalid');
+  });
+});
+
+describe('ralph.config.yaml role think', () => {
+  it('keeps think on a role model', async () => {
+    const { ModelConfigSchema } = await import('../../../src/config/schema-validator');
+    const r = ModelConfigSchema.parse({ provider: 'ollama', model: 'm', think: false });
+    expect(r.think).toBe(false);
   });
 });

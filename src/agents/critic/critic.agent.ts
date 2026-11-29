@@ -7,6 +7,7 @@
  * @module agents/critic
  */
 
+import { resolveLanguage } from '../../helpers/language-support';
 import { BaseAgent, AgentResult, TokenUsage } from '../base-agent';
 import type {
   AgentContext,
@@ -152,12 +153,14 @@ export class CriticAgent extends BaseAgent {
    * Build review prompt for GPT
    */
   private buildReviewPrompt(request: ReviewRequest): string {
+    const profile = resolveLanguage(undefined, request.filePath);
     return `Objective: ${request.objective}
 
 File: ${request.filePath}
+Language: ${profile.label}
 
-Code to review:
-\`\`\`typescript
+Code to review (${profile.label}):
+\`\`\`${profile.fence}
 ${request.code}
 \`\`\`
 

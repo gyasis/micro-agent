@@ -5,7 +5,7 @@
  * Used by the Ralph Loop run command before iterations begin.
  *
  * Design decisions:
- * - Uses ProviderRouter (reads ANTHROPIC_API_KEY from env) not getSimpleCompletion (legacy ini)
+ * - Uses ProviderRouter (reads the provider's key/host from env) not getSimpleCompletion (legacy ini)
  * - Pure functions — no class, no module-level side effects
  * - Dynamic import from run.ts (matches runSimpleIteration pattern)
  *
@@ -31,7 +31,9 @@ export interface TestGeneratorOptions {
   workingDir: string;
   /** Detected test framework (vitest/jest/pytest/rspec/mocha/cargo/custom) */
   framework: string;
-  /** LLM model override; defaults to claude-sonnet-4-20250514 */
+  /** LLM provider; defaults to 'ollama' (this env has no Anthropic/OpenAI-default) */
+  provider?: 'anthropic' | 'google' | 'openai' | 'ollama' | 'azure' | 'huggingface';
+  /** LLM model override; defaults to devstral:latest (free local coder) */
   model?: string;
   verbose?: boolean;
 }
@@ -105,7 +107,8 @@ export async function generateTestFile(
     objective,
     workingDir,
     framework,
-    model = 'claude-sonnet-4-20250514',
+    provider = 'ollama',
+    model = 'devstral:latest',
   } = options;
 
   // Resolve test file path — null means skip (Rust)
@@ -138,10 +141,10 @@ export async function generateTestFile(
     packageJson,
   );
 
-  // Call ProviderRouter (reads ANTHROPIC_API_KEY from env)
+  // Call ProviderRouter (reads the provider's key/host from env)
   const router = new ProviderRouter();
   const response = await router.complete({
-    provider: 'anthropic',
+    provider,
     model,
     messages,
     temperature: 0.7,
@@ -186,7 +189,10 @@ function resolveTestFilePath(
     case '.py':
       return path.join(dir, `test_${basename}${ext}`);
     case '.rs':
-      return null; // Rust uses inline #[test] — skip
+      // Rust integration test → crate-root tests/<name>.rs (public-API criteria).
+      // Inline #[cfg(test)] injection for private/unit criteria is a separate
+      // strategy (PRD maloop_unification, Open Item). Prefixed to avoid collisions.
+      return path.join('tests', `sentinel_${basename}.rs`);
     case '.rb':
       return path.join(dir, `${basename}_spec${ext}`);
     default:
@@ -222,6 +228,10 @@ function buildTestCommand(
     case 'rspec':
       return `bundle exec rspec ${testFilePath}`;
     case 'cargo':
+      // Run only the generated integration test. NOTE: uses `cargo` on PATH; a
+      // project with an isolated toolchain (e.g. ./.tooling/bin/cargo) should have
+      // dev-kid rewrite the binary when it wires the generated command (PRD U1).
+      return `cargo test --test ${basenameNoExt}`;
     case 'custom':
     default:
       return 'npm test';

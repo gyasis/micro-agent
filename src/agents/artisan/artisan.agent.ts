@@ -18,6 +18,11 @@ import { promises as fs } from 'fs';
 import path from 'path';
 import type { MemoryVault } from '../../memory/memory-vault';
 import { calculateCost } from '../../llm/cost-calculator';
+import {
+  resolveLanguage,
+  codeBlockRegexFor,
+  type LanguageProfile,
+} from '../../helpers/language-support';
 
 export interface CodeGenerationRequest {
   objective: string;
@@ -26,6 +31,10 @@ export interface CodeGenerationRequest {
   testCommand: string;
   testFramework: string;
   constraints?: string[];
+  /** Errors from the PREVIOUS iteration's test/compile run, to fix this time.
+   *  Critical for convergence under per-iteration context reset (the artisan
+   *  would otherwise regenerate blind — origin: gentle-eye 2026-05-27). */
+  previousErrors?: string[];
 }
 
 export interface GeneratedCode {
@@ -135,6 +144,14 @@ export class ArtisanAgent extends BaseAgent {
    * Build code generation request from context
    */
   private buildGenerationRequest(context: AgentContext): CodeGenerationRequest {
+    // Surface the previous iteration's test/compile failures so the artisan
+    // FIXES them (it regenerates under context-reset, so this must be re-fed).
+    const previousErrors: string[] = (
+      (context.test as any)?.lastResult?.failures || []
+    )
+      .map((f: any) => f?.errorMessage)
+      .filter((m: any): m is string => typeof m === 'string' && m.length > 0);
+
     return {
       objective: context.objective,
       targetFile: context.targetFile,
@@ -142,6 +159,7 @@ export class ArtisanAgent extends BaseAgent {
       testCommand: context.test.command,
       testFramework: context.test.framework,
       constraints: context.constraints,
+      previousErrors,
     };
   }
 
@@ -166,7 +184,9 @@ export class ArtisanAgent extends BaseAgent {
       const results = await this.memoryVault.searchSimilarErrors(objective, {
         limit: 3,
         minSimilarity: 0.7,
-        language: (context.metadata?.language as string) || 'typescript',
+        language:
+          (context.metadata?.language as string) ||
+          resolveLanguage(context.test?.framework).language,
       });
 
       this.logger.info('MemoryVault query results', {
@@ -226,8 +246,23 @@ export class ArtisanAgent extends BaseAgent {
       context.librarianContext?.contextSummary ||
       'No context summary available';
 
-    const testInfo = `Test command: ${request.testCommand}
+    // Centralized language resolution — NO hardcoded language anywhere below.
+    const profile = resolveLanguage(request.testFramework, request.targetFile);
+
+    const testInfo = `Target language: ${profile.label}
+Test command: ${request.testCommand}
 Test framework: ${request.testFramework}`;
+
+    // CONVERGENCE: the previous attempt's compiler/test errors. The model
+    // regenerates under context-reset, so without this it repeats the same
+    // mistakes (origin: gentle-eye 2026-05-27 — 5 blind iterations re-adding
+    // the same unused import).
+    const previousErrorsSection =
+      request.previousErrors && request.previousErrors.length > 0
+        ? `\n⚠️ YOUR PREVIOUS ATTEMPT FAILED with these errors — FIX THEM in this revision:\n${request.previousErrors
+            .map((e) => '```\n' + e.slice(0, 1500) + '\n```')
+            .join('\n')}\n`
+        : '';
 
     const constraintsSection = request.constraints
       ? `\nConstraints:\n${request.constraints.map((c) => `- ${c}`).join('\n')}`
@@ -255,26 +290,25 @@ Context summary:
 ${librarianSummary}
 
 ${testInfo}
-
+${previousErrorsSection}
 Relevant files:
 ${contextSection}
 ${constraintsSection}
 ${learnedSection}
 
-Generate production-quality code to achieve the objective. Follow these requirements:
-1. Write clean, maintainable, well-documented code
+Generate production-quality ${profile.label} code to achieve the objective. Follow these requirements:
+1. Write clean, maintainable, well-documented ${profile.label} code
 2. Include proper error handling
-3. Follow TypeScript/JavaScript best practices
+3. Follow ${profile.practices}
 4. Ensure code will pass the specified tests
 5. Use existing patterns from the codebase
-${learnedSolutions.length > 0 ? '6. Apply learned solutions listed above to avoid past mistakes' : ''}
+6. Output ${profile.label} ONLY — do NOT emit any other language
+${learnedSolutions.length > 0 ? '7. Apply learned solutions listed above to avoid past mistakes' : ''}
 
-Output format:
-\`\`\`typescript
-// Code here
-\`\`\`
-
-Then explain your reasoning and approach in 2-3 sentences.`;
+Output format: exactly ONE fenced ${profile.fence} code block containing the
+COMPLETE ${profile.label} implementation (no placeholder comments, no "rest of
+code" — the full file as I will paste it verbatim). After the block, explain
+your reasoning in 2-3 sentences.`;
   }
 
   /**
@@ -303,8 +337,10 @@ ${file.content.split('\n').length > 30 ? '... (truncated)' : ''}
     response: string,
     request: CodeGenerationRequest,
   ): GeneratedCode {
-    // Extract code from markdown code blocks
-    const codeBlockRegex = /```(?:typescript|javascript|ts|js)?\n([\s\S]*?)```/;
+    // Extract code from markdown code blocks — language-aware (prefers the
+    // target fence, falls back to any fenced block).
+    const profile = resolveLanguage(request.testFramework, request.targetFile);
+    const codeBlockRegex = codeBlockRegexFor(profile);
     const match = response.match(codeBlockRegex);
 
     if (!match) {
@@ -325,7 +361,8 @@ ${file.content.split('\n').length > 30 ? '... (truncated)' : ''}
 
     // Determine file path
     const filePath =
-      request.targetFile || this.inferFilePath(code, request.objective);
+      request.targetFile ||
+      this.inferFilePath(code, request.objective, profile);
 
     return {
       filePath,
@@ -337,18 +374,21 @@ ${file.content.split('\n').length > 30 ? '... (truncated)' : ''}
   /**
    * Infer file path from code content and objective
    */
-  private inferFilePath(code: string, objective: string): string {
-    // Try to extract from code structure
+  private inferFilePath(
+    code: string,
+    objective: string,
+    profile: LanguageProfile,
+  ): string {
+    const ext = profile.ext;
+    // Try to extract from code structure (TS/JS form)
     const classMatch = code.match(/export\s+(?:default\s+)?class\s+(\w+)/);
     if (classMatch) {
-      const className = classMatch[1];
-      return `src/${this.toKebabCase(className)}.ts`;
+      return `src/${this.toKebabCase(classMatch[1])}.${ext}`;
     }
 
     const functionMatch = code.match(/export\s+(?:async\s+)?function\s+(\w+)/);
     if (functionMatch) {
-      const functionName = functionMatch[1];
-      return `src/${this.toKebabCase(functionName)}.ts`;
+      return `src/${this.toKebabCase(functionMatch[1])}.${ext}`;
     }
 
     // Fallback: use objective
@@ -358,7 +398,7 @@ ${file.content.split('\n').length > 30 ? '... (truncated)' : ''}
       .replace(/\s+/g, '-')
       .substring(0, 50);
 
-    return `src/${sanitized}.ts`;
+    return `src/${sanitized}.${ext}`;
   }
 
   /**
@@ -466,10 +506,11 @@ Your role:
 - Ensure code will pass the specified tests
 
 Output requirements:
-1. Provide code in a markdown code block (typescript/javascript)
+1. Provide code in a markdown code block tagged with the TARGET LANGUAGE
+   stated in the user message (e.g. \`\`\`rust, \`\`\`python, \`\`\`go, \`\`\`typescript).
+   Write in that language ONLY — never substitute another language.
 2. Follow the existing file structure and naming conventions
-3. Use TypeScript types and interfaces appropriately
-4. Include JSDoc comments for public APIs
-5. After the code block, explain your reasoning in 2-3 sentences
+3. Use the target language's idiomatic types, error handling, and doc comments
+4. After the code block, explain your reasoning in 2-3 sentences
 
 Focus on correctness, clarity, and maintainability.`;

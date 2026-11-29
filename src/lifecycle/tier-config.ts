@@ -20,6 +20,13 @@ const TierConfigSchema = z.object({
   }),
   maxIterations: z.number().int().min(1).max(100),
   models: TierModelsSchema,
+  think: z
+    .object({
+      artisan: z.boolean().optional(),
+      librarian: z.boolean().optional(),
+      critic: z.boolean().optional(),
+    })
+    .optional(),
 });
 
 const TierGlobalSchema = z.object({

@@ -68,7 +68,7 @@ describe('resolveTestFilePath', () => {
     mockGlob.mockResolvedValue([]);
     mockComplete.mockResolvedValue({
       content: '```typescript\ntest code\n```',
-      model: 'claude-sonnet-4-20250514',
+      model: 'devstral:latest',
     });
   });
 
@@ -102,15 +102,15 @@ describe('resolveTestFilePath', () => {
     expect(result.testFilePath).toBe('services/test_auth.py');
   });
 
-  it('.rs target → throws (Rust skip)', async () => {
-    await expect(
-      generateTestFile({
-        targetFile: 'src/lib.rs',
-        objective: 'test lib',
-        workingDir: '/project',
-        framework: 'cargo',
-      }),
-    ).rejects.toThrow(/Rust/);
+  it('.rs target → generates tests/sentinel_<name>.rs (Rust integration)', async () => {
+    const result = await generateTestFile({
+      targetFile: 'src/lib.rs',
+      objective: 'test lib',
+      workingDir: '/project',
+      framework: 'cargo',
+    });
+    expect(result.testFilePath).toBe('tests/sentinel_lib.rs');
+    expect(result.testCommand).toBe('cargo test --test sentinel_lib');
   });
 
   it('nested path → same directory preserved', async () => {
@@ -149,7 +149,7 @@ describe('extractCodeBlock (via generateTestFile)', () => {
   it('extracts content from typescript fence', async () => {
     mockComplete.mockResolvedValue({
       content: '```typescript\nimport { foo } from "./foo";\ntest("x", () => {});\n```',
-      model: 'claude-sonnet-4-20250514',
+      model: 'devstral:latest',
     });
     await generateTestFile({
       targetFile: 'src/foo.ts',
@@ -164,7 +164,7 @@ describe('extractCodeBlock (via generateTestFile)', () => {
   it('extracts content from python fence', async () => {
     mockComplete.mockResolvedValue({
       content: '```python\ndef test_foo(): pass\n```',
-      model: 'claude-sonnet-4-20250514',
+      model: 'devstral:latest',
     });
     await generateTestFile({
       targetFile: 'src/foo.py',
@@ -179,7 +179,7 @@ describe('extractCodeBlock (via generateTestFile)', () => {
   it('returns raw string when no fence present', async () => {
     mockComplete.mockResolvedValue({
       content: 'test("plain", () => {})',
-      model: 'claude-sonnet-4-20250514',
+      model: 'devstral:latest',
     });
     await generateTestFile({
       targetFile: 'src/foo.ts',
@@ -194,7 +194,7 @@ describe('extractCodeBlock (via generateTestFile)', () => {
   it('handles fence without language specifier', async () => {
     mockComplete.mockResolvedValue({
       content: '```\ntest code here\n```',
-      model: 'claude-sonnet-4-20250514',
+      model: 'devstral:latest',
     });
     await generateTestFile({
       targetFile: 'src/foo.ts',
@@ -218,7 +218,7 @@ describe('buildTestCommand', () => {
     mockGlob.mockResolvedValue([]);
     mockComplete.mockResolvedValue({
       content: 'test code',
-      model: 'claude-sonnet-4-20250514',
+      model: 'devstral:latest',
     });
   });
 
@@ -272,16 +272,14 @@ describe('buildTestCommand', () => {
     expect(result.testCommand).toBe('npm test');
   });
 
-  it('cargo → npm test fallback', async () => {
-    // cargo files are .rs which throw, so test with unknown framework
-    // by mocking resolveTestFilePath via a non-.rs file with cargo framework
+  it('cargo → cargo test --test <name>', async () => {
     const result = await generateTestFile({
       targetFile: 'src/foo.ts',
       objective: 'test',
       workingDir: '/project',
       framework: 'cargo',
     });
-    expect(result.testCommand).toBe('npm test');
+    expect(result.testCommand).toContain('cargo test --test');
   });
 });
 
@@ -344,11 +342,11 @@ describe('generateTestFile', () => {
     mockGlob.mockResolvedValue([]);
     mockComplete.mockResolvedValue({
       content: '```typescript\ntest("multiply", () => {})\n```',
-      model: 'claude-sonnet-4-20250514',
+      model: 'devstral:latest',
     });
   });
 
-  it('calls router.complete() with provider: anthropic', async () => {
+  it('calls router.complete() with provider: ollama', async () => {
     await generateTestFile({
       targetFile: 'src/math.ts',
       objective: 'test math',
@@ -356,11 +354,11 @@ describe('generateTestFile', () => {
       framework: 'vitest',
     });
     expect(mockComplete).toHaveBeenCalledWith(
-      expect.objectContaining({ provider: 'anthropic' }),
+      expect.objectContaining({ provider: 'ollama' }),
     );
   });
 
-  it('uses claude-sonnet-4-20250514 by default', async () => {
+  it('uses devstral:latest by default', async () => {
     await generateTestFile({
       targetFile: 'src/math.ts',
       objective: 'test',
@@ -368,7 +366,7 @@ describe('generateTestFile', () => {
       framework: 'vitest',
     });
     expect(mockComplete).toHaveBeenCalledWith(
-      expect.objectContaining({ model: 'claude-sonnet-4-20250514' }),
+      expect.objectContaining({ model: 'devstral:latest' }),
     );
   });
 
@@ -419,15 +417,14 @@ describe('generateTestFile', () => {
     expect(result.testCommand).toContain('pytest');
   });
 
-  it('throws for Rust (.rs) target', async () => {
-    await expect(
-      generateTestFile({
-        targetFile: 'src/lib.rs',
-        objective: 'test',
-        workingDir: '/project',
-        framework: 'cargo',
-      }),
-    ).rejects.toThrow();
+  it('Rust (.rs) target → generates a tests/sentinel_*.rs integration test', async () => {
+    const result = await generateTestFile({
+      targetFile: 'src/lib.rs',
+      objective: 'test',
+      workingDir: '/project',
+      framework: 'cargo',
+    });
+    expect(result.testFilePath).toBe('tests/sentinel_lib.rs');
   });
 
   it('includes up to 2 example tests in messages when available', async () => {

@@ -13,7 +13,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import OpenAI, { AzureOpenAI } from 'openai';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { HfInference } from '@huggingface/inference';
-import ollama from 'ollama';
+import ollama, { Ollama } from 'ollama';
 import { calculateCost } from './cost-calculator';
 
 export interface ProviderConfig {
@@ -27,6 +27,7 @@ export interface ProviderConfig {
   model: string;
   apiKey?: string;
   baseUrl?: string; // For Ollama or custom endpoints
+  think?: boolean; // Ollama `think`; undefined leaves the model's default
   endpoint?: string; // For Azure OpenAI
   deployment?: string; // For Azure OpenAI
   apiVersion?: string; // For Azure OpenAI
@@ -119,6 +120,7 @@ export class ProviderRouter extends EventEmitter {
     endpoint?: string;
     deployment?: string;
     apiVersion?: string;
+    think?: boolean;
   }): Promise<CompletionResponse> {
     // Build config from params
     const config: ProviderConfig = {
@@ -132,6 +134,7 @@ export class ProviderRouter extends EventEmitter {
       temperature: params.temperature,
       maxTokens: params.maxTokens,
       topP: params.topP,
+      think: params.think,
     };
 
     const request: CompletionRequest = {
@@ -445,9 +448,50 @@ export class ProviderRouter extends EventEmitter {
     config: ProviderConfig,
     request: CompletionRequest,
   ): Promise<CompletionResponse> {
-    const response = await ollama.chat({
+    // Ollama Cloud models use a ":cloud" / "-cloud" suffix and are served from
+    // https://ollama.com with a Bearer API key. Everything else is a local or
+    // remote self-hosted daemon addressed by OLLAMA_HOST (the default `ollama`
+    // singleton only talks to localhost, so a remote host needs an explicit client).
+    const isCloud =
+      config.model.endsWith('-cloud') || config.model.endsWith(':cloud');
+
+    let client: Ollama | typeof ollama;
+    if (isCloud) {
+      const apiKey = process.env.OLLAMA_API_KEY;
+      if (!apiKey) {
+        throw new Error(
+          'Ollama Cloud model requires OLLAMA_API_KEY\n→ Fix: create a key at https://ollama.com/settings/keys and set OLLAMA_API_KEY (e.g. in ~/.config/environment.d/ollama-cloud.conf)',
+        );
+      }
+      // ollama 0.5.x has no `headers` option, so inject the Bearer token via a
+      // fetch wrapper to authenticate against Ollama Cloud.
+      const cloudFetch: any = (input: any, init: any = {}) =>
+        fetch(input, {
+          ...init,
+          headers: {
+            ...(init.headers ?? {}),
+            Authorization: `Bearer ${apiKey}`,
+          },
+        });
+      client = new Ollama({ host: 'https://ollama.com', fetch: cloudFetch });
+    } else {
+      const host =
+        config.baseUrl ||
+        process.env.OLLAMA_BASE_URL ||
+        process.env.OLLAMA_HOST ||
+        'http://127.0.0.1:11434';
+      // Reuse the default singleton for localhost; build a client for a remote host.
+      client = host === 'http://127.0.0.1:11434' ? ollama : new Ollama({ host });
+    }
+
+    // ollama-js 0.5.x has no `think` type but forwards the field to /api/chat.
+    const thinkField: object =
+      config.think !== undefined ? { think: config.think } : {};
+    const response = await client.chat({
+      ...thinkField,
       model: config.model,
       messages: request.messages as any,
+      stream: false,
       options: {
         temperature: request.temperature ?? config.temperature ?? 0.7,
         num_predict: request.maxTokens ?? config.maxTokens,

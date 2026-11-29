@@ -19,6 +19,7 @@ export const ModelConfigSchema = z.object({
   temperature: z.number().min(0).max(2).optional(),
   maxTokens: z.number().positive().optional(),
   baseUrl: z.string().url().optional(), // For Ollama or custom endpoints
+  think: z.boolean().optional(), // Ollama `think`; unset keeps the model's default
 });
 
 /**

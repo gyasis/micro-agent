@@ -556,6 +556,7 @@ async function initializeAgents(
     model:
       options.librarian || config.models?.librarian?.model || 'qwen3-coder:30b',
     temperature: config.models?.librarian?.temperature || 0.3,
+    think: config.models?.librarian?.think,
   };
 
   const artisanConfig = {
@@ -564,6 +565,7 @@ async function initializeAgents(
     model:
       options.artisan || config.models?.artisan?.model || 'devstral:latest',
     temperature: config.models?.artisan?.temperature || 0.7,
+    think: config.models?.artisan?.think,
   };
 
   const criticConfig = {
@@ -571,6 +573,7 @@ async function initializeAgents(
     provider: config.models?.critic?.provider || 'ollama',
     model: options.critic || config.models?.critic?.model || 'deepseek-r1:32b',
     temperature: config.models?.critic?.temperature || 0.2,
+    think: config.models?.critic?.think,
   };
 
   const librarian = new LibrarianAgent(
@@ -1154,15 +1157,15 @@ async function runTierLoop(
     // Apply tier model overrides to agents
     if (tier.models?.artisan) {
       const artisanSpec = parseModelSpec(tier.models.artisan);
-      agents.artisan.updateConfig({ provider: artisanSpec.provider, model: artisanSpec.model });
+      agents.artisan.updateConfig({ provider: artisanSpec.provider, model: artisanSpec.model, think: tier.think?.artisan });
     }
     if (tier.models?.librarian) {
       const libSpec = parseModelSpec(tier.models.librarian);
-      agents.librarian.updateConfig({ provider: libSpec.provider, model: libSpec.model });
+      agents.librarian.updateConfig({ provider: libSpec.provider, model: libSpec.model, think: tier.think?.librarian });
     }
     if (tier.models?.critic) {
       const critSpec = parseModelSpec(tier.models.critic);
-      agents.critic.updateConfig({ provider: critSpec.provider, model: critSpec.model });
+      agents.critic.updateConfig({ provider: critSpec.provider, model: critSpec.model, think: tier.think?.critic });
     }
 
     const { result, finalContext } = await runTier(

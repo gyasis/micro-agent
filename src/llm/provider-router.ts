@@ -27,6 +27,7 @@ export interface ProviderConfig {
   model: string;
   apiKey?: string;
   baseUrl?: string; // For Ollama or custom endpoints
+  think?: boolean; // Ollama `think`; undefined leaves the model's default
   endpoint?: string; // For Azure OpenAI
   deployment?: string; // For Azure OpenAI
   apiVersion?: string; // For Azure OpenAI
@@ -119,6 +120,7 @@ export class ProviderRouter extends EventEmitter {
     endpoint?: string;
     deployment?: string;
     apiVersion?: string;
+    think?: boolean;
   }): Promise<CompletionResponse> {
     // Build config from params
     const config: ProviderConfig = {
@@ -132,6 +134,7 @@ export class ProviderRouter extends EventEmitter {
       temperature: params.temperature,
       maxTokens: params.maxTokens,
       topP: params.topP,
+      think: params.think,
     };
 
     const request: CompletionRequest = {
@@ -481,9 +484,14 @@ export class ProviderRouter extends EventEmitter {
       client = host === 'http://127.0.0.1:11434' ? ollama : new Ollama({ host });
     }
 
+    // ollama-js 0.5.x has no `think` type but forwards the field to /api/chat.
+    const thinkField: object =
+      config.think !== undefined ? { think: config.think } : {};
     const response = await client.chat({
+      ...thinkField,
       model: config.model,
       messages: request.messages as any,
+      stream: false,
       options: {
         temperature: request.temperature ?? config.temperature ?? 0.7,
         num_predict: request.maxTokens ?? config.maxTokens,

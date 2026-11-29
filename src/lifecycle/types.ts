@@ -161,6 +161,8 @@ export interface TierConfig {
   mode: 'simple' | 'full';
   maxIterations: number;
   models: TierModels;
+  /** Per-role Ollama `think`; an absent role keeps the model's default. */
+  think?: { artisan?: boolean; librarian?: boolean; critic?: boolean };
 }
 
 export interface TierGlobal {

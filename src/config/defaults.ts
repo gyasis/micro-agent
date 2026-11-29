@@ -15,25 +15,29 @@ import type { RalphConfig } from './schema-validator';
  */
 export function getDefaults(): RalphConfig {
   return {
+    // Provider env (this fork): OpenAI + Gemini + remote Ollama (192.168.0.159).
+    // NO Anthropic, NO Azure. Free-first — local Ollama carries the default load,
+    // mirroring ~/.config/environment.d/sio-ollama.conf. Cost rule: never gpt-4 /
+    // gpt-5 full; cheap tiers (gpt-4o-mini, gpt-5-mini/nano, gemini flash) only.
     models: {
       librarian: {
-        provider: 'google',
-        model: 'gemini-2.5-flash', // Stable workhorse model (Feb 2026)
+        provider: 'ollama',
+        model: 'qwen3-coder:30b', // free local — context + code understanding
         temperature: 0.3, // Low temp for context analysis
       },
       artisan: {
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-20250514',
+        provider: 'ollama',
+        model: 'devstral:latest', // free local — agentic SWE coder (edit→test→fix)
         temperature: 0.7, // Moderate temp for code generation
       },
       critic: {
-        provider: 'openai',
-        model: 'gpt-4.1-mini',
+        provider: 'ollama',
+        model: 'deepseek-r1:32b', // free local — reasoning review
         temperature: 0.2, // Low temp for logic review
       },
       chaos: {
-        provider: 'anthropic',
-        model: 'claude-sonnet-4-20250514',
+        provider: 'google',
+        model: 'gemini-flash-latest', // rolling-latest cheap flash for adversarial gen
         temperature: 0.9, // High temp for creative adversarial testing
       },
     },

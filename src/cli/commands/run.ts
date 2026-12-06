@@ -647,6 +647,7 @@ async function runSimpleIteration(
   const testResult = await testRunner.runTests({
     workingDirectory: context.workingDirectory,
     testCommand: context.test.command,
+    framework: context.test.framework,
     timeout: 120000,
   });
 
@@ -824,6 +825,7 @@ async function runSingleIteration(
   const testResult = await testRunner.runTests({
     workingDirectory: context.workingDirectory,
     testCommand: context.test.command,
+    framework: context.test.framework,
     timeout: 120000, // 2 minutes
   });
 

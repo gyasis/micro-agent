@@ -26,6 +26,8 @@ const execAsync = promisify(exec);
 export interface TestRunOptions {
   workingDirectory: string;
   testCommand?: string;
+  /** Framework named by the caller (`-f`); wins over directory detection. */
+  framework?: string;
   timeout?: number; // milliseconds
   env?: Record<string, string>;
 }
@@ -77,7 +79,7 @@ export class TestRunner {
       // Step 1: Detect framework from working directory (always run for parser selection)
       let testCommand = options.testCommand;
       const detection = await detectFramework(options.workingDirectory);
-      framework = detection.framework;
+      framework = (options.framework as TestFramework) || detection.framework;
 
       if (!testCommand) {
         testCommand = detection.command || getDefaultTestCommand(framework);
@@ -211,7 +213,8 @@ export class TestRunner {
     // Determine framework from command or detection
     let framework = detectedFramework;
 
-    if (!framework) {
+    // 'custom' means the directory gave no answer; the command may still name one.
+    if (!framework || framework === 'custom') {
       framework = this.detectFrameworkFromCommand(command);
     }
 

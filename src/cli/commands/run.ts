@@ -77,6 +77,7 @@ export interface RunOptions {
   fullMode?: boolean; // --full flag
   tierConfig?: string; // --tier-config <path>
   generate?: boolean; // Commander sets false when --no-generate is passed
+  criterion?: string; // --criterion <text>: the task's measurable completion criterion (Goal-as-Test)
 }
 
 /**
@@ -111,47 +112,12 @@ export async function runCommand(
     const params = await prepareRunParameters(target, options, config);
     logger.info('Run parameters prepared', params);
 
-    // Step 2.5: Test Generation
-    // Skip if: --no-generate set, --test provided, no target file, or Rust target
-    if (params.targetFile && options.generate !== false && !options.test) {
-      const { findExistingTests, generateTestFile } = await import(
-        '../../helpers/test-generator'
-      );
-      const ext = path.extname(params.targetFile);
-      if (ext === '.rs') {
-        logger.info(
-          `Skipping test generation for Rust (.rs) — use inline #[test] blocks`,
-        );
-      } else {
-        const existingTest = await findExistingTests(
-          params.targetFile,
-          params.workingDirectory,
-        );
-        if (!existingTest) {
-          logger.info(
-            `No tests found for ${params.targetFile} — generating with Sonnet...`,
-          );
-          try {
-            const genResult = await generateTestFile({
-              targetFile: params.targetFile,
-              objective: params.objective,
-              workingDir: params.workingDirectory,
-              framework: params.testFramework,
-              model: options.artisan || 'claude-sonnet-4-20250514',
-              verbose: options.verbose,
-            });
-            logger.info(`Generated: ${genResult.testFilePath}`);
-            params.testCommand = genResult.testCommand;
-          } catch (genErr) {
-            logger.warn(
-              `Test generation failed: ${String(genErr)} — continuing without generated test`,
-            );
-          }
-        } else {
-          logger.info(`Using existing tests: ${existingTest}`);
-        }
-      }
-    }
+    // Step 2.5: Test Generation (Goal-as-Test, shared helper).
+    // This is the path dev-kid actually drives (main flow / simple mode). The
+    // helper un-gates generation when the provided command is compile-only
+    // (e.g. `cargo check`), supports Rust, and folds in the criterion.
+    // (PRD maloop_unification U1/U3/U4)
+    await maybeGenerateBehavioralTest(params, options, config);
 
     // Step 3: Initialize infrastructure
     const { providerRouter, costTracker, iterationManager, contextMonitor } =
@@ -539,13 +505,16 @@ async function prepareRunParameters(
  * Parse a model spec like "ollama/qwen2.5-coder:latest" into { provider, model }.
  * Bare model names (no slash) default to openai.
  */
-function parseModelSpec(spec: string): { provider: string; model: string } {
+function parseModelSpec(spec: string): {
+  provider: 'anthropic' | 'google' | 'openai' | 'ollama' | 'azure' | 'huggingface';
+  model: string;
+} {
   const slashIndex = spec.indexOf('/');
   if (slashIndex === -1) {
     return { provider: 'openai', model: spec };
   }
   return {
-    provider: spec.slice(0, slashIndex),
+    provider: spec.slice(0, slashIndex) as any,
     model: spec.slice(slashIndex + 1),
   };
 }
@@ -580,27 +549,31 @@ async function initializeAgents(
   costTracker: CostTracker,
   options: RunOptions,
 ) {
+  // Fallbacks match defaults.ts (free-first local Ollama; no Anthropic key in this env).
   const librarianConfig = {
     type: 'librarian' as const,
-    provider: config.models?.librarian?.provider || 'google',
+    provider: config.models?.librarian?.provider || 'ollama',
     model:
-      options.librarian || config.models?.librarian?.model || 'gemini-2.0-pro',
+      options.librarian || config.models?.librarian?.model || 'qwen3-coder:30b',
     temperature: config.models?.librarian?.temperature || 0.3,
+    think: config.models?.librarian?.think,
   };
 
   const artisanConfig = {
     type: 'artisan' as const,
-    provider: config.models?.artisan?.provider || 'anthropic',
+    provider: config.models?.artisan?.provider || 'ollama',
     model:
-      options.artisan || config.models?.artisan?.model || 'claude-sonnet-4.5',
+      options.artisan || config.models?.artisan?.model || 'devstral:latest',
     temperature: config.models?.artisan?.temperature || 0.7,
+    think: config.models?.artisan?.think,
   };
 
   const criticConfig = {
     type: 'critic' as const,
-    provider: config.models?.critic?.provider || 'openai',
-    model: options.critic || config.models?.critic?.model || 'gpt-4.1-mini',
+    provider: config.models?.critic?.provider || 'ollama',
+    model: options.critic || config.models?.critic?.model || 'deepseek-r1:32b',
     temperature: config.models?.critic?.temperature || 0.2,
+    think: config.models?.critic?.think,
   };
 
   const librarian = new LibrarianAgent(
@@ -697,9 +670,11 @@ async function runSimpleIteration(
     for (const failure of failedTests.slice(0, 5)) {
       logger.info(`    ✗ ${failure.name}`);
       if (failure.error?.message) {
-        logger.info(
-          `      ${failure.error.message.split('\n')[0].slice(0, 120)}`,
-        );
+        // Observable: show the first ~12 lines of the real error (rustc spans,
+        // assertion diffs) — not just a 120-char first line. The agent gets the
+        // full message; the operator/log gets enough to SEE what broke.
+        const lines = failure.error.message.split('\n').slice(0, 12);
+        for (const l of lines) logger.info(`      │ ${l.slice(0, 200)}`);
       }
     }
   }
@@ -898,6 +873,160 @@ async function resetContext(
 /**
  * Run the tier escalation loop when --tier-config is provided.
  */
+/**
+ * Goal-as-Test: ensure the run validates BEHAVIOR, not just compilation.
+ *
+ * If a target file exists and the provided test command is a weak compile-only
+ * check (`cargo check`/`build`, `tsc`, `go build`) — or there's no test — generate
+ * a real behavioral test (now incl. Rust → `tests/sentinel_<name>.rs`) and point
+ * the test command at it, rewriting the cargo binary to the project's toolchain
+ * (e.g. ./.tooling/bin/cargo). Folds the task criterion into the objective.
+ * Shared by the main flow AND the tier loop so there is ONE place for this.
+ * (PRD maloop_unification U1/U3/U4)
+ */
+async function maybeGenerateBehavioralTest(
+  params: any,
+  options: RunOptions,
+  config: any,
+): Promise<void> {
+  if (options.criterion) {
+    params.objective =
+      `${params.objective}\n\nCOMPLETION CRITERION (the goal — make the SOURCE ` +
+      `satisfy this; do NOT weaken the test to pass):\n${options.criterion}`;
+  }
+  if (!params.targetFile || options.generate === false) return;
+  const providedCmd: string = params.testCommand || '';
+  const isCompileOnly = /\b(cargo\s+(check|build)|tsc(\s|$)|go\s+build)\b/.test(
+    providedCmd,
+  );
+  // A real (non-compile-only) test command was given → keep it, don't generate.
+  if (!isCompileOnly && providedCmd) return;
+  try {
+    const { findExistingTests, generateTestFile } = await import(
+      '../../helpers/test-generator'
+    );
+    const existing = await findExistingTests(
+      params.targetFile,
+      params.workingDirectory,
+    );
+    if (existing) {
+      logger.info(`[goal-as-test] Using existing test: ${existing}`);
+      return;
+    }
+    logger.info(
+      `[goal-as-test] "${providedCmd || '(none)'}" is compile-only — generating a ` +
+        `behavioral test for ${params.targetFile}`,
+    );
+    const genResult = await generateTestFile({
+      targetFile: params.targetFile,
+      objective: params.objective,
+      workingDir: params.workingDirectory,
+      framework: params.testFramework,
+      provider: (config.models?.artisan?.provider as any) || 'ollama',
+      model:
+        options.artisan || config.models?.artisan?.model || 'devstral:latest',
+      verbose: options.verbose,
+    });
+    // Rewrite the cargo binary to match the project's toolchain so the generated
+    // command runs in isolated setups (e.g. ./.tooling/bin/cargo test --test X).
+    const rewriteCargoBin = (cmd: string): string => {
+      const bm = providedCmd.match(/^(\S*cargo)\s+(?:check|build|test)/);
+      return bm && cmd.startsWith('cargo ')
+        ? bm[1] + cmd.slice('cargo'.length)
+        : cmd;
+    };
+    const genCmd = rewriteCargoBin(genResult.testCommand);
+    logger.info(
+      `[goal-as-test] Generated ${genResult.testFilePath}; test command → ${genCmd}`,
+    );
+
+    // ── U5-lite + test-immutability + QA-author escalation ───────────────────
+    // A generated test that does NOT COMPILE is BROKEN. Handing it to the fix
+    // loop makes the artisan rewrite SOURCE to chase a broken test (observed in
+    // the gentle-eye smoke). So compile-gate it (`cargo … --no-run`); on failure
+    // ESCALATE authoring to a stronger "QA-author" model once; if STILL broken,
+    // DISCARD the test and fall back to the provided command — never mangle
+    // source for a bad test. (PRD devkid_sentinel_goal_as_test U5)
+    const isCargoCmd =
+      /(^|\/|\s)cargo(\s|$)/.test(genCmd) || params.testFramework === 'cargo';
+    const compiles = async (cmd: string): Promise<boolean> => {
+      if (!isCargoCmd) return true; // compile-gate implemented for cargo today
+      const { execSync } = await import('node:child_process');
+      try {
+        execSync(`${cmd} --no-run`, {
+          cwd: params.workingDirectory,
+          stdio: 'pipe',
+          timeout: 180000,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    if (await compiles(genCmd)) {
+      params.testCommand = genCmd;
+    } else {
+      logger.warn(
+        `[goal-as-test] Generated test does NOT compile — escalating to a stronger QA-author model...`,
+      );
+      let recovered = false;
+      try {
+        // Strong author: Sonnet when an Anthropic key is configured, else the
+        // tier's critic / a strong cloud model.
+        const qaProvider = (process.env.ANTHROPIC_API_KEY
+          ? 'anthropic'
+          : config.models?.critic?.provider || 'google') as any;
+        const qaModel = process.env.ANTHROPIC_API_KEY
+          ? 'claude-sonnet-4-6'
+          : config.models?.critic?.model || 'gemini-2.5-pro';
+        const regen = await generateTestFile({
+          targetFile: params.targetFile,
+          objective: params.objective,
+          workingDir: params.workingDirectory,
+          framework: params.testFramework,
+          provider: qaProvider,
+          model: qaModel,
+          verbose: options.verbose,
+        });
+        const regenCmd = rewriteCargoBin(regen.testCommand);
+        if (await compiles(regenCmd)) {
+          logger.info(
+            `[goal-as-test] QA-author (${qaModel}) produced a COMPILING test — using it.`,
+          );
+          params.testCommand = regenCmd;
+          recovered = true;
+        }
+      } catch (qaErr) {
+        logger.warn(
+          `[goal-as-test] QA-author escalation failed: ${String(qaErr)}`,
+        );
+      }
+      if (!recovered) {
+        logger.warn(
+          `[goal-as-test] No compiling test could be generated — DISCARDING it and ` +
+            `falling back to "${providedCmd}" (refusing to drive a source fix with a broken test).`,
+        );
+        try {
+          const fsp = await import('node:fs/promises');
+          const p = await import('node:path');
+          await fsp.rm(
+            p.resolve(params.workingDirectory, genResult.testFilePath),
+            { force: true },
+          );
+        } catch {}
+        params.testCommand = providedCmd;
+      }
+    }
+    // ─────────────────────────────────────────────────────────────────────────
+  } catch (genErr) {
+    logger.warn(
+      `[goal-as-test] Test generation failed: ${String(genErr)} — falling back ` +
+        `to the provided command`,
+    );
+  }
+}
+
 async function runTierLoop(
   target: string,
   options: RunOptions,
@@ -970,6 +1099,10 @@ async function runTierLoop(
   const startedAt = new Date().toISOString();
   const params = await prepareRunParameters(target, options, config);
 
+  // Goal-as-Test (shared helper) — generate a behavioral test when the command is
+  // compile-only. (PRD maloop_unification U1/U3/U4)
+  await maybeGenerateBehavioralTest(params, options, config);
+
   if (auditDb) {
     writeRunMetadata(auditDb, {
       runId,
@@ -1024,15 +1157,15 @@ async function runTierLoop(
     // Apply tier model overrides to agents
     if (tier.models?.artisan) {
       const artisanSpec = parseModelSpec(tier.models.artisan);
-      agents.artisan.updateConfig({ provider: artisanSpec.provider, model: artisanSpec.model });
+      agents.artisan.updateConfig({ provider: artisanSpec.provider, model: artisanSpec.model, think: tier.think?.artisan });
     }
     if (tier.models?.librarian) {
       const libSpec = parseModelSpec(tier.models.librarian);
-      agents.librarian.updateConfig({ provider: libSpec.provider, model: libSpec.model });
+      agents.librarian.updateConfig({ provider: libSpec.provider, model: libSpec.model, think: tier.think?.librarian });
     }
     if (tier.models?.critic) {
       const critSpec = parseModelSpec(tier.models.critic);
-      agents.critic.updateConfig({ provider: critSpec.provider, model: critSpec.model });
+      agents.critic.updateConfig({ provider: critSpec.provider, model: critSpec.model, think: tier.think?.critic });
     }
 
     const { result, finalContext } = await runTier(

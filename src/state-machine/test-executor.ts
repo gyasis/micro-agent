@@ -137,7 +137,34 @@ export async function executeTests(
         const testResults = await parseTestOutput(framework, output);
         testResults.summary.duration = duration / 1000;
 
-        const success = testResults.summary.status === 'passed';
+        // We are in the catch block → the command EXITED NON-ZERO, which is
+        // ALWAYS a failure, even if the parser found no "tests". A compile gate
+        // (`cargo check` / `rustc`) emits COMPILER errors, not test results, so
+        // the parser legitimately reports 0 tests. Force failure and attach the
+        // raw compiler output so the coding agent receives the real error and
+        // the operator can SEE it (origin: gentle-eye 2026-05-27 — rustc error
+        // was lost as "no error captured", 5 wasted iterations).
+        if (testResults.summary.failed === 0) {
+          testResults.summary.status = 'failed';
+          testResults.summary.failed = 1;
+          testResults.tests = [
+            ...(testResults.tests || []),
+            {
+              id: 'compile-or-command-error',
+              name: 'Compile / command failure (non-zero exit)',
+              file: targetFile || 'unknown',
+              status: 'error' as const,
+              duration: 0,
+              error: {
+                message:
+                  output.trim().slice(-4000) ||
+                  `Command failed: ${error.message}`,
+              },
+            },
+          ];
+        }
+
+        const success = false; // non-zero exit in the catch is never success
 
         logger.info('Tests executed with failures', {
           framework,
@@ -258,8 +285,13 @@ function enhanceTestCommand(
       }
   }
 
-  // Add target file filter if specified
-  if (targetFile) {
+  // Add target-file filter ONLY for JS test-name-filter frameworks. cargo /
+  // pytest / go interpret a bare basename as a wrong positional arg, which
+  // breaks an explicit command like `cargo check` (origin: gentle-eye 2026-05-27).
+  if (
+    targetFile &&
+    (['vitest', 'jest', 'mocha'] as TestFramework[]).includes(framework)
+  ) {
     enhanced += ` ${path.basename(targetFile, path.extname(targetFile))}`;
   }
 

@@ -7,6 +7,7 @@
  * @module agents/librarian
  */
 
+import { resolveLanguage } from '../../helpers/language-support';
 import { BaseAgent, AgentResult, TokenUsage } from '../base-agent';
 import type {
   AgentContext,
@@ -128,19 +129,22 @@ export class LibrarianAgent extends BaseAgent {
     workingDir: string,
     targetFile?: string,
   ): Promise<string[]> {
+    // Language-aware discovery: glob the TARGET language's files (not just *.ts).
+    // On a Rust repo, *.ts globs return zero → librarian returns no context →
+    // artisan flies blind (origin: gentle-eye 2026-05-27).
+    const profile = resolveLanguage(undefined, targetFile);
+    const exts = [...new Set([profile.ext, ...profile.fenceAliases])].filter(
+      (e) => /^[a-z0-9]+$/.test(e),
+    );
     const patterns = [
-      '**/*.ts',
-      '**/*.tsx',
-      '**/*.js',
-      '**/*.jsx',
+      ...exts.map((e) => `**/*.${e}`),
       '!node_modules/**',
       '!dist/**',
       '!build/**',
+      '!target/**',
       '!coverage/**',
-      '!**/*.test.ts',
-      '!**/*.test.js',
-      '!**/*.spec.ts',
-      '!**/*.spec.js',
+      '!**/*.test.*',
+      '!**/*.spec.*',
     ];
 
     const files = await glob(patterns, {

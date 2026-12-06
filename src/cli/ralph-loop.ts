@@ -86,6 +86,10 @@ program
     '--no-generate',
     'Skip automatic test file generation when no test file exists',
   )
+  .option(
+    '--criterion <text>',
+    "The task's measurable completion criterion — folded into the objective and the generated test (Goal-as-Test)",
+  )
   .action(async (target, options) => {
     try {
       await runCommand(target, options);

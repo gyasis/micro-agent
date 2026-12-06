@@ -30,6 +30,7 @@ export interface AgentConfig {
   temperature: number;
   maxTokens?: number;
   timeout?: number;
+  think?: boolean;
 }
 
 export type { AgentContext };
@@ -227,6 +228,7 @@ export abstract class BaseAgent extends EventEmitter {
       ],
       temperature: options?.temperature ?? this.config.temperature,
       maxTokens: options?.maxTokens ?? this.config.maxTokens,
+      think: this.config.think,
     });
 
     // Map provider-router usage to base-agent TokenUsage interface

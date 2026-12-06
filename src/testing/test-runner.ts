@@ -12,6 +12,7 @@ import { promisify } from 'util';
 import {
   detectFramework,
   getDefaultTestCommand,
+  type TestFramework,
 } from '../parsers/framework-detector';
 import { parserRegistry } from '../parsers/base-parser';
 import { JestParser } from '../parsers/jest-parser';
@@ -64,6 +65,9 @@ export class TestRunner {
   async runTests(options: TestRunOptions): Promise<TestRunResult> {
     const startTime = Date.now();
 
+    // Hoisted above try so the catch block can reference framework when
+    // surfacing raw compiler output on non-zero exit.
+    let framework: TestFramework | undefined;
     try {
       this.logger?.info('Starting test execution', {
         workingDirectory: options.workingDirectory,
@@ -73,7 +77,7 @@ export class TestRunner {
       // Step 1: Detect framework from working directory (always run for parser selection)
       let testCommand = options.testCommand;
       const detection = await detectFramework(options.workingDirectory);
-      let framework = detection.framework;
+      framework = detection.framework;
 
       if (!testCommand) {
         testCommand = detection.command || getDefaultTestCommand(framework);
@@ -137,11 +141,38 @@ export class TestRunner {
 
       // Try to parse output even on failure (tests might have failed but still produced output)
       try {
+        const rawOutput =
+          (error.stdout || '') + '\n' + (error.stderr || '');
         const results = await this.parseTestOutput(
           error.stdout || '',
           error.stderr || '',
           options.testCommand || 'unknown',
+          framework, // pass detected framework (was omitted → re-detect churn)
         );
+
+        // Non-zero exit is ALWAYS a failure. If the parser found no failing
+        // tests (e.g. a `cargo check`/`rustc` COMPILE gate produces compiler
+        // errors, not test results), surface the RAW compiler output so the
+        // coding agent receives the real error and the operator can SEE it.
+        // (origin: gentle-eye 2026-05-27 — rustc errors were dropped as
+        // "0 failed / no error captured", burning every iteration blind.)
+        if (results.summary.failed === 0) {
+          results.summary.status = 'failed';
+          results.summary.failed = 1;
+          results.tests = [
+            ...(results.tests || []),
+            {
+              id: 'compile-or-command-error',
+              name: 'Compile / command failure (non-zero exit)',
+              file: 'unknown',
+              status: 'error' as const,
+              duration: 0,
+              error: {
+                message: rawOutput.trim().slice(-4000) || error.message,
+              },
+            },
+          ];
+        }
 
         return {
           success: false,
@@ -189,7 +220,14 @@ export class TestRunner {
 
     if (!parser) {
       this.logger?.warn('No parser found for framework', { framework });
-      return this.createErrorResult(`No parser for framework: ${framework}`);
+      // CRITICAL: do NOT swallow the raw output. The compiler/test error lives
+      // in fullOutput — the coding agent needs it verbatim to fix the file
+      // (origin: gentle-eye 2026-05-27 — 5 wasted iterations because the rustc
+      // error was replaced by a generic "No parser" message).
+      return this.createErrorResult(
+        `No parser for framework: ${framework}`,
+        fullOutput,
+      );
     }
 
     // Parse output
@@ -199,13 +237,13 @@ export class TestRunner {
       // Validate result
       if (!parser.validate(result)) {
         this.logger?.warn('Parser validation failed', { framework });
-        return this.createErrorResult('Parser validation failed');
+        return this.createErrorResult('Parser validation failed', fullOutput);
       }
 
       return result;
     } catch (error: any) {
       this.logger?.error('Failed to parse test output', error);
-      return this.createErrorResult(error.message);
+      return this.createErrorResult(error.message, fullOutput);
     }
   }
 
@@ -219,7 +257,10 @@ export class TestRunner {
     if (lowerCommand.includes('jest')) return 'jest';
     if (lowerCommand.includes('mocha')) return 'mocha';
     if (lowerCommand.includes('pytest')) return 'pytest';
-    if (lowerCommand.includes('cargo test')) return 'cargo';
+    // Match any cargo subcommand (check/build/clippy/test) AND bare rustc —
+    // not just `cargo test` (origin: gentle-eye 2026-05-27, a `rustc …` gate
+    // fell through to 'custom' → no parser → rustc error never fed back).
+    if (lowerCommand.includes('cargo') || lowerCommand.includes('rustc')) return 'cargo';
     if (lowerCommand.includes('rspec')) return 'rspec';
     if (lowerCommand.includes('mvn test')) return 'junit';
 
@@ -229,7 +270,17 @@ export class TestRunner {
   /**
    * Create error result
    */
-  private createErrorResult(errorMessage: string): RalphTestResult {
+  private createErrorResult(
+    errorMessage: string,
+    rawOutput?: string,
+  ): RalphTestResult {
+    // Embed the raw compiler/test output so the coding agent receives the
+    // ACTUAL error (e.g. the rustc `error[E...]` / unused-import message),
+    // not just a generic wrapper. Truncate to keep the prompt bounded.
+    const raw = (rawOutput || '').trim();
+    const detail = raw
+      ? `${errorMessage}\n\n--- raw test output ---\n${raw.slice(-4000)}`
+      : errorMessage;
     return {
       framework: 'custom',
       version: '1.0.0',
@@ -250,7 +301,7 @@ export class TestRunner {
           status: 'error',
           duration: 0,
           error: {
-            message: errorMessage,
+            message: detail,
           },
         },
       ],

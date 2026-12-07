@@ -233,6 +233,29 @@ export class PytestParser extends BaseTestParser {
         continue;
       }
 
+      // Short test summary line: "FAILED path::name - message" (all modes)
+      const shortMatch = line.match(
+        /^(FAILED|ERROR) ([\w/._-]+\.py)::([\w_]+(?:::\w+)*)(?:\[[^\]]*\])?(?: - (.*))?$/,
+      );
+      if (shortMatch) {
+        const id = this.generateTestId(shortMatch[2], shortMatch[3]);
+        const message = shortMatch[4] || 'Test failed';
+        const existing = tests.find((t) => t.id === id);
+        if (existing) {
+          existing.error = { ...existing.error, message };
+        } else {
+          tests.push({
+            id,
+            name: shortMatch[3],
+            file: shortMatch[2],
+            status: shortMatch[1] === 'ERROR' ? 'error' : 'failed',
+            duration: 0,
+            error: { message },
+          });
+        }
+        continue;
+      }
+
       // Detect failure sections
       if (line.includes('FAILURES') || line.includes('ERRORS')) {
         inFailureSection = true;
@@ -276,6 +299,18 @@ export class PytestParser extends BaseTestParser {
     result.tests = tests;
     result.summary = this.calculateSummary(tests);
 
+    // pytest's final line ("1 failed, 2 passed in 0.05s") counts every test in
+    // every output mode; quiet mode prints no per-test lines.
+    const counts = this.parseSummaryLine(lines);
+    if (counts) {
+      const failed = counts.failed + counts.error;
+      result.summary.passed = counts.passed;
+      result.summary.failed = failed;
+      result.summary.skipped = counts.skipped;
+      result.summary.total = counts.passed + failed + counts.skipped;
+      result.summary.status = failed > 0 ? 'failed' : 'passed';
+    }
+
     // Extract duration from summary
     const durationMatch = output.match(/in\s+(\d+(?:\.\d+)?)\s*s(?:econds)?/);
     if (durationMatch) {
@@ -283,6 +318,32 @@ export class PytestParser extends BaseTestParser {
     }
 
     return result;
+  }
+
+  /**
+   * Read the counts from pytest's last summary line, if there is one.
+   */
+  private parseSummaryLine(
+    lines: string[],
+  ): { passed: number; failed: number; error: number; skipped: number } | null {
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!/\bin \d+(?:\.\d+)?s\b/.test(line)) continue;
+      const pairs = [
+        ...line.matchAll(/(\d+) (passed|failed|errors?|skipped|xfailed|xpassed)\b/g),
+      ];
+      if (pairs.length === 0) continue;
+      const c = { passed: 0, failed: 0, error: 0, skipped: 0 };
+      for (const [, n, kind] of pairs) {
+        const v = Number(n);
+        if (kind === 'passed' || kind === 'xpassed') c.passed += v;
+        else if (kind === 'failed') c.failed += v;
+        else if (kind.startsWith('error')) c.error += v;
+        else c.skipped += v;
+      }
+      return c;
+    }
+    return null;
   }
 
   /**

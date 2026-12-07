@@ -22,6 +22,7 @@ export interface ContextUsage {
   agent: string;
   model: string;
   tokens: number;
+  /** Fraction of the context window used; NaN when the window is unknown. */
   percentage: number;
   timestamp: number;
 }
@@ -93,9 +94,8 @@ export class ContextMonitor extends EventEmitter {
 
     if (!this.contextLimits[model]) {
       console.warn(
-        `⚠️  Unknown model "${model}" - using conservative 8k token limit`,
+        `⚠️  Context window of "${model}" is unknown - counting tokens without thresholds`,
       );
-      this.contextLimits[model] = 8_000;
     }
   }
 
@@ -116,6 +116,7 @@ export class ContextMonitor extends EventEmitter {
     this.tokenCounts.set(agent, newTotal);
 
     const limit = this.contextLimits[model];
+    if (!limit) return null;
     const percentage = newTotal / limit;
 
     // Emit usage update
@@ -187,7 +188,7 @@ export class ContextMonitor extends EventEmitter {
       agent,
       model,
       tokens,
-      percentage: tokens / limit,
+      percentage: limit ? tokens / limit : NaN,
       timestamp: Date.now(),
     };
   }
@@ -204,7 +205,7 @@ export class ContextMonitor extends EventEmitter {
         agent,
         model,
         tokens,
-        percentage: tokens / limit,
+        percentage: limit ? tokens / limit : NaN,
         timestamp: Date.now(),
       });
     }
@@ -220,6 +221,7 @@ export class ContextMonitor extends EventEmitter {
       if (!model) continue;
 
       const limit = this.contextLimits[model];
+      if (!limit) continue;
       const percentage = tokens / limit;
 
       if (percentage >= THRESHOLDS.WARNING) {

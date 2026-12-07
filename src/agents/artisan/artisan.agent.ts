@@ -18,6 +18,7 @@ import { promises as fs } from 'fs';
 import path from 'path';
 import type { MemoryVault } from '../../memory/memory-vault';
 import { calculateCost } from '../../llm/cost-calculator';
+import { findExistingTests } from '../../helpers/test-generator';
 import {
   resolveLanguage,
   codeBlockRegexFor,
@@ -35,6 +36,8 @@ export interface CodeGenerationRequest {
    *  Critical for convergence under per-iteration context reset (the artisan
    *  would otherwise regenerate blind — origin: gentle-eye 2026-05-27). */
   previousErrors?: string[];
+  /** Full current text of the target file and its test file, read from disk. */
+  sources?: FileContext[];
 }
 
 export interface GeneratedCode {
@@ -79,6 +82,10 @@ export class ArtisanAgent extends BaseAgent {
     try {
       // Step 1: Build generation request
       const request = this.buildGenerationRequest(context);
+      request.sources = await this.readSources(
+        request.targetFile,
+        context.workingDirectory,
+      );
       this.emitProgress('Generation request prepared');
 
       // Step 1.5: Query MemoryVault for similar errors (T063)
@@ -164,6 +171,33 @@ export class ArtisanAgent extends BaseAgent {
   }
 
   /**
+   * Read the target file and its test file in full. The model must return the
+   * whole target file, so it has to see the whole file and what the tests expect.
+   */
+  private async readSources(
+    targetFile: string | undefined,
+    workingDirectory: string,
+  ): Promise<FileContext[]> {
+    if (!targetFile) return [];
+    const paths = [path.resolve(workingDirectory, targetFile)];
+    const testFile = await findExistingTests(targetFile, workingDirectory);
+    if (testFile) paths.push(testFile);
+
+    const sources: FileContext[] = [];
+    for (const p of paths) {
+      try {
+        sources.push({
+          path: path.relative(workingDirectory, p),
+          content: await fs.readFile(p, 'utf-8'),
+        });
+      } catch {
+        // A target that does not exist yet is a new file; nothing to show.
+      }
+    }
+    return sources;
+  }
+
+  /**
    * Query MemoryVault for similar error patterns (T063)
    */
   private async queryMemoryVault(context: AgentContext): Promise<
@@ -218,9 +252,13 @@ export class ArtisanAgent extends BaseAgent {
       const response = await this.callLLM(prompt, {
         systemPrompt: ARTISAN_SYSTEM_PROMPT,
         temperature: 0.7,
-        maxTokens: 4000,
       });
 
+      if (response.finishReason === 'length') {
+        throw new Error(
+          'Model output was cut off at its token limit before the code was complete',
+        );
+      }
       const generated = this.parseCodeResponse(response.content, request);
       return { generated, usage: response.usage };
     } catch (error) {
@@ -291,6 +329,7 @@ ${librarianSummary}
 
 ${testInfo}
 ${previousErrorsSection}
+${this.formatSources(request.sources || [])}
 Relevant files:
 ${contextSection}
 ${constraintsSection}
@@ -303,12 +342,25 @@ Generate production-quality ${profile.label} code to achieve the objective. Foll
 4. Ensure code will pass the specified tests
 5. Use existing patterns from the codebase
 6. Output ${profile.label} ONLY — do NOT emit any other language
-${learnedSolutions.length > 0 ? '7. Apply learned solutions listed above to avoid past mistakes' : ''}
+7. Keep the existing code: change only what the objective and the tests need, and add nothing they do not ask for
+${learnedSolutions.length > 0 ? '8. Apply learned solutions listed above to avoid past mistakes' : ''}
 
 Output format: exactly ONE fenced ${profile.fence} code block containing the
 COMPLETE ${profile.label} implementation (no placeholder comments, no "rest of
 code" — the full file as I will paste it verbatim). After the block, explain
 your reasoning in 2-3 sentences.`;
+  }
+
+  /**
+   * Format the full target and test files for the prompt
+   */
+  private formatSources(sources: FileContext[]): string {
+    if (sources.length === 0) return '';
+    return (
+      sources
+        .map((f) => `Current contents of ${f.path}:\n\`\`\`\n${f.content}\n\`\`\``)
+        .join('\n\n') + '\n'
+    );
   }
 
   /**

@@ -41,8 +41,7 @@ program
   .option('-t, --test <command>', 'Test command to run (e.g., "npm test")')
   .option(
     '-f, --framework <name>',
-    'Test framework: vitest|jest|pytest|cargo|custom',
-    'vitest',
+    'Test framework: vitest|jest|pytest|cargo|custom (default: detected)',
   )
   .option('-i, --max-iterations <n>', 'Maximum iterations', '30')
   .option('-b, --max-budget <n>', 'Maximum cost in USD', '2.00')

@@ -216,7 +216,7 @@ export abstract class BaseAgent extends EventEmitter {
       maxTokens?: number;
       temperature?: number;
     },
-  ): Promise<{ content: string; usage: TokenUsage }> {
+  ): Promise<{ content: string; usage: TokenUsage; finishReason?: string }> {
     const response = await this.providerRouter.complete({
       provider: this.config.provider,
       model: this.config.model,
@@ -234,6 +234,7 @@ export abstract class BaseAgent extends EventEmitter {
     // Map provider-router usage to base-agent TokenUsage interface
     return {
       content: response.content,
+      finishReason: response.finishReason,
       usage: {
         input: response.usage.promptTokens,
         output: response.usage.completionTokens,

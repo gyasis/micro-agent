@@ -519,7 +519,7 @@ export class ProviderRouter extends EventEmitter {
         totalTokens,
       },
       cost: 0, // Ollama is free (local)
-      finishReason: 'stop',
+      finishReason: response.done_reason || 'stop',
     };
   }
 
